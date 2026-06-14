@@ -1,6 +1,6 @@
 package com.example.sunnyweather.logic.network
 
-import android.telecom.Call
+import retrofit2.Call
 import com.example.sunnyweather.SunnyWeatherApplication
 import com.example.sunnyweather.logic.model.DailyResponse
 import com.example.sunnyweather.logic.model.RealtimeResponse

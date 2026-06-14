@@ -23,18 +23,21 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.amap.api.maps.AMap
+import com.amap.api.maps.MapView
+import com.amap.api.maps.model.LatLng
+import com.amap.api.maps.model.MarkerOptions
 import com.example.sunnyweather.R
-import com.example.sunnyweather.SunnyWeatherApplication
-import com.example.sunnyweather.ui.place.PlaceFragment
 import com.example.sunnyweather.logic.database.WeatherDatabase
 import com.example.sunnyweather.logic.model.Weather
 import com.example.sunnyweather.logic.model.getSky
+import com.example.sunnyweather.ui.place.PlaceFragment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Locale
 
 class WeatherActivity : AppCompatActivity() {
 
@@ -56,9 +59,9 @@ class WeatherActivity : AppCompatActivity() {
 
     private lateinit var savedCityAdapter: SavedCityAdapter
     private val allCities = mutableListOf<com.example.sunnyweather.logic.model.WeatherEntity>()
-
-    // 广播接收器：接收保存城市成功的广播，刷新列表
     private var saveSuccessReceiver: android.content.BroadcastReceiver? = null
+    private lateinit var mapView: MapView
+    private var aMap: AMap? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,15 +71,9 @@ class WeatherActivity : AppCompatActivity() {
             window.statusBarColor = Color.TRANSPARENT
         }
         setContentView(R.layout.activity_weather)
-        if (viewModel.locationLng.isEmpty()) {
-            viewModel.locationLng = intent.getStringExtra("location_lng") ?: ""
-        }
-        if (viewModel.locationLat.isEmpty()) {
-            viewModel.locationLat = intent.getStringExtra("location_lat") ?: ""
-        }
-        if (viewModel.placeName.isEmpty()) {
-            viewModel.placeName = intent.getStringExtra("place_name") ?: ""
-        }
+        if (viewModel.locationLng.isEmpty()) viewModel.locationLng = intent.getStringExtra("location_lng") ?: ""
+        if (viewModel.locationLat.isEmpty()) viewModel.locationLat = intent.getStringExtra("location_lat") ?: ""
+        if (viewModel.placeName.isEmpty()) viewModel.placeName = intent.getStringExtra("place_name") ?: ""
         placeName = findViewById(R.id.placeName)
         currentTemp = findViewById(R.id.currentTemp)
         currentSky = findViewById(R.id.currentSky)
@@ -90,7 +87,9 @@ class WeatherActivity : AppCompatActivity() {
         forecastLayout = findViewById(R.id.forecastLayout)
         drawerLayout = findViewById(R.id.drawerLayout)
         swipeRefresh = findViewById(R.id.swipeRefresh)
-
+        mapView = findViewById(R.id.mapView)
+        mapView.onCreate(savedInstanceState)
+        aMap = mapView.map
         setupSavedCityList()
 
         viewModel.weatherLiveData.observe(this, Observer<Result<Weather>> { result ->
@@ -99,68 +98,60 @@ class WeatherActivity : AppCompatActivity() {
                 showWeatherInfo(weather)
                 loadSavedCities()
             } else {
-                val exception = result.exceptionOrNull()
-                val errorMsg = if (exception != null) {
-                    "Failed to get weather: ${exception.message}"
-                } else {
-                    "Unable to get weather info"
-                }
                 Toast.makeText(this@WeatherActivity, "Failed to get weather", Toast.LENGTH_SHORT).show()
-                exception?.printStackTrace()
+                result.exceptionOrNull()?.printStackTrace()
             }
             swipeRefresh?.isRefreshing = false
         })
+
         navBtn = findViewById(R.id.navBtn)
         swipeRefresh?.setColorSchemeResources(R.color.colorPrimary)
         loadSavedCities()
         loadCachedWeatherIfAvailable()
+        updateMap()
         refreshWeather()
-        swipeRefresh?.setOnRefreshListener {
-            refreshWeather()
-        }
-        navBtn?.setOnClickListener {
-            drawerLayout?.openDrawer(GravityCompat.START)
-        }
+        swipeRefresh?.setOnRefreshListener { refreshWeather() }
+        navBtn?.setOnClickListener { drawerLayout?.openDrawer(GravityCompat.START) }
         drawerLayout?.addDrawerListener(object : DrawerLayout.DrawerListener {
             override fun onDrawerStateChanged(newState: Int) {}
             override fun onDrawerSlide(drawerView: View, slideOffset: Float) {}
-            override fun onDrawerOpened(drawerView: View) {
-                loadSavedCities()
-            }
+            override fun onDrawerOpened(drawerView: View) { loadSavedCities() }
             override fun onDrawerClosed(drawerView: View) {
                 val manager = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                 manager.hideSoftInputFromWindow(drawerView.windowToken, InputMethodManager.HIDE_NOT_ALWAYS)
             }
         })
 
-        // 注册保存成功广播接收器（Android 13+ 需要指定 RECEIVER_NOT_EXPORTED）
         try {
             saveSuccessReceiver = object : android.content.BroadcastReceiver() {
                 override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
-                    android.util.Log.d("SunnyWeather_Save", "Received save success broadcast, refreshing list")
                     loadSavedCities()
                 }
             }
             registerReceiver(
                 saveSuccessReceiver,
                 android.content.IntentFilter(PlaceFragment.ACTION_SAVE_SUCCESS),
-                android.content.Context.RECEIVER_NOT_EXPORTED
+                Context.RECEIVER_NOT_EXPORTED
             )
         } catch (e: Exception) {
-            android.util.Log.e("SunnyWeather_Save", "Failed to register receiver: ${e.message}", e)
+            Log.e("SunnyWeather_Save", "register receiver failed: ${e.message}", e)
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        // 注销广播接收器
-        saveSuccessReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (e: Exception) {
-                android.util.Log.e("SunnyWeather_Save", "Failed to unregister receiver: ${e.message}", e)
-            }
-        }
+    override fun onResume() { super.onResume(); mapView.onResume() }
+    override fun onPause() { mapView.onPause(); super.onPause() }
+    override fun onDestroy() { super.onDestroy(); saveSuccessReceiver?.let { runCatching { unregisterReceiver(it) } }; mapView.onDestroy() }
+    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); mapView.onSaveInstanceState(outState) }
+    override fun onLowMemory() { super.onLowMemory(); mapView.onLowMemory() }
+
+    private fun updateMap() {
+        val map = aMap ?: return
+        val lat = viewModel.locationLat.toDoubleOrNull() ?: 39.9042
+        val lng = viewModel.locationLng.toDoubleOrNull() ?: 116.4074
+        val location = LatLng(lat, lng)
+        map.clear()
+        map.addMarker(MarkerOptions().position(location).title(viewModel.placeName))
+        map.moveCamera(com.amap.api.maps.CameraUpdateFactory.newLatLngZoom(location, 10f))
     }
 
     private fun setupSavedCityList() {
@@ -173,19 +164,15 @@ class WeatherActivity : AppCompatActivity() {
                 viewModel.locationLat = city.lat
                 viewModel.placeName = city.placeName
                 refreshWeather()
+                updateMap()
                 drawerLayout?.closeDrawers()
             },
-            onDeleteClick = { city ->
-                deleteSavedCity(city)
-            }
+            onDeleteClick = { city -> deleteSavedCity(city) }
         )
         savedCityList.adapter = savedCityAdapter
-
         filterEdit.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                filterCities(s.toString())
-            }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { filterCities(s.toString()) }
             override fun afterTextChanged(s: android.text.Editable?) {}
         })
     }
@@ -194,25 +181,13 @@ class WeatherActivity : AppCompatActivity() {
         val db = WeatherDatabase.getInstance(this)
         GlobalScope.launch(Dispatchers.IO) {
             val cities = db.weatherDao().getAllWeather()
-            Log.d("SunnyWeather_Save", "loadSavedCities: found ${cities.size} cities in DB: ${cities.map { it.placeName }}")
-            allCities.clear()
-            allCities.addAll(cities)
-            withContext(Dispatchers.Main) {
-                savedCityAdapter.setCities(cities)
-                Log.d("SunnyWeather_Save", "loadSavedCities: setCities called with ${cities.size} cities")
-            }
+            allCities.clear(); allCities.addAll(cities)
+            withContext(Dispatchers.Main) { savedCityAdapter.setCities(cities) }
         }
     }
 
     private fun filterCities(keyword: String) {
-        if (keyword.isEmpty()) {
-            savedCityAdapter.setCities(allCities)
-        } else {
-            val filtered = allCities.filter {
-                it.placeName.contains(keyword, ignoreCase = true)
-            }
-            savedCityAdapter.setCities(filtered)
-        }
+        savedCityAdapter.setCities(if (keyword.isEmpty()) allCities else allCities.filter { it.placeName.contains(keyword, ignoreCase = true) })
     }
 
     private fun deleteSavedCity(city: com.example.sunnyweather.logic.model.WeatherEntity) {
@@ -234,12 +209,7 @@ class WeatherActivity : AppCompatActivity() {
     private fun loadCachedWeatherIfAvailable() {
         GlobalScope.launch(Dispatchers.IO) {
             val cachedWeather = viewModel.getCachedWeather(viewModel.locationLng, viewModel.locationLat)
-            if (cachedWeather != null) {
-                withContext(Dispatchers.Main) {
-                    showWeatherInfo(cachedWeather)
-                    Toast.makeText(this@WeatherActivity, "Using offline cached data", Toast.LENGTH_SHORT).show()
-                }
-            }
+            if (cachedWeather != null) withContext(Dispatchers.Main) { showWeatherInfo(cachedWeather) }
         }
     }
 
@@ -247,45 +217,27 @@ class WeatherActivity : AppCompatActivity() {
         placeName?.text = viewModel.placeName
         val realtime = weather.realtime
         val daily = weather.daily
-        val currentTempText = "${realtime.temperature.toInt()} ℃"
-        currentTemp?.text = currentTempText
+        currentTemp?.text = "${realtime.temperature.toInt()} ℃"
         currentSky?.text = getSky(realtime.skycon).info
-        val currentPM25Text = "AQI: ${realtime.airQuality.aqi.chn.toInt()}"
-        currentAQI?.text = currentPM25Text
+        currentAQI?.text = "AQI: ${realtime.airQuality.aqi.chn.toInt()}"
         nowLayout?.setBackgroundResource(getSky(realtime.skycon).bg)
         forecastLayout?.removeAllViews()
-        val days = daily.skycon.size
-        for (i in 0 until days) {
+        for (i in 0 until daily.skycon.size) {
             val skycon = daily.skycon[i]
             val temperature = daily.temperature[i]
             val view = LayoutInflater.from(this).inflate(R.layout.forecast_item, forecastLayout, false)
-            val dateInfo = view.findViewById<TextView>(R.id.dateInfo)
-            val skyIcon = view.findViewById<ImageView>(R.id.skyIcon)
-            val skyInfo = view.findViewById<TextView>(R.id.skyInfo)
-            val temperatureInfo = view.findViewById<TextView>(R.id.temperatureInfo)
-            val simpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            dateInfo.text = simpleDateFormat.format(skycon.date)
+            view.findViewById<TextView>(R.id.dateInfo).text = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(skycon.date)
             val sky = getSky(skycon.value)
-            skyIcon.setImageResource(sky.icon)
-            skyInfo.text = sky.info
-            val tempText = "${temperature.min.toInt()} ~ ${temperature.max.toInt()} ℃"
-            temperatureInfo.text = tempText
+            view.findViewById<ImageView>(R.id.skyIcon).setImageResource(sky.icon)
+            view.findViewById<TextView>(R.id.skyInfo).text = sky.info
+            view.findViewById<TextView>(R.id.temperatureInfo).text = "${temperature.min.toInt()} ~ ${temperature.max.toInt()} ℃"
             forecastLayout?.addView(view)
         }
         val lifeIndex = daily.lifeIndex
-        if (lifeIndex.coldRisk.isNotEmpty()) {
-            coldRiskText?.text = lifeIndex.coldRisk[0].desc
-        }
-        if (lifeIndex.dressing.isNotEmpty()) {
-            dressingText?.text = lifeIndex.dressing[0].desc
-        }
-        if (lifeIndex.ultraviolet.isNotEmpty()) {
-            ultravioletText?.text = lifeIndex.ultraviolet[0].desc
-        }
-        if (lifeIndex.carWashing.isNotEmpty()) {
-            carWashingText?.text = lifeIndex.carWashing[0].desc
-        }
+        if (lifeIndex.coldRisk.isNotEmpty()) coldRiskText?.text = lifeIndex.coldRisk[0].desc
+        if (lifeIndex.dressing.isNotEmpty()) dressingText?.text = lifeIndex.dressing[0].desc
+        if (lifeIndex.ultraviolet.isNotEmpty()) ultravioletText?.text = lifeIndex.ultraviolet[0].desc
+        if (lifeIndex.carWashing.isNotEmpty()) carWashingText?.text = lifeIndex.carWashing[0].desc
         weatherLayout?.visibility = View.VISIBLE
-        android.util.Log.d("SunnyWeather_Save", "showWeatherInfo: weatherLayout set to VISIBLE")
     }
 }
